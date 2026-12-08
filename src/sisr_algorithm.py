@@ -35,7 +35,10 @@ def update_W(c, W, A_c, B_c, lr):
     v_e = torch.linalg.solve(K_sym, e)
     v_b = torch.linalg.solve(K_sym, b)
 
-    r_cc = (v_e[c] + 0.25 * v_b[c] ** 2).sqrt() + 0.5 * v_b[c]
+    # global minimizer is the root whose sign matches beta
+    beta = v_b[c]
+    disc = (v_e[c] + 0.25 * beta**2).sqrt()
+    r_cc = torch.where(beta >= 0, 0.5 * beta + disc, 0.5 * beta - disc)
     r_c = v_e / r_cc + v_b
     W[c] = r_c @ W
     return W
@@ -159,7 +162,7 @@ def sisr(
             current_objective = metrics[-1]["train_error"]
             if k == 0:
                 ckpt_objective = current_objective
-            if current_objective >= 1.2 * ckpt_objective:
+            if current_objective - ckpt_objective >= 0.2 * abs(ckpt_objective):
                 lr_unmix /= factor
                 print(
                     f"Objective increased from {ckpt_objective} to {current_objective}! Setting W learning rate to {lr_unmix:0.7f}"
@@ -193,25 +196,19 @@ def sisr(
                 x_batch = x[i_idx]
             B_rows = torch.zeros_like(W)
             for model_id, model in enumerate(models):
-                # update unmixing matrix and model parameters manually
+                # update model parameters manually
                 with torch.enable_grad():
-                    W.requires_grad = True
                     loss = model(W[model_id] @ x_batch, y_batch[:, model_id])[0]
-                    # loss = model(W @ x_batch, y_batch)[0]
-                    grads = torch.autograd.grad(
-                        loss, inputs=[W] + list(model.parameters())
-                    )
-                    W.requires_grad = False
+                    grads = torch.autograd.grad(loss, inputs=list(model.parameters()))
 
-                B_rows[model_id] += grads[0][model_id]  # <-- take the row, NO transpose
                 if optim == "sgd":
-                    for grad, param in zip(grads[1:], list(model.parameters())):
+                    for grad, param in zip(grads, list(model.parameters())):
                         # proximal step
                         param -= lr_model * grad
                         param /= 1 + weight_decay * lr_model
                 elif optim == "adam":
                     for grad, param, m_param, v_param in zip(
-                        grads[1:],
+                        grads,
                         list(model.parameters()),
                         momentum[model_id],
                         variance[model_id],
@@ -238,6 +235,14 @@ def sisr(
                         f"Unrecognized optimizer '{optim}'! options: ['sgd', 'adam', 'none']"
                     )
 
+                # gradient w.r.t. W at the updated model parameters
+                with torch.enable_grad():
+                    W.requires_grad = True
+                    loss_B = model(W[model_id] @ x_batch, y_batch[:, model_id])[0]
+                    (grad_W,) = torch.autograd.grad(loss_B, inputs=[W])
+                    W.requires_grad = False
+                B_rows[model_id] += grad_W[model_id]  # take the row, no transpose
+
                 # running estimate of supervised loss
                 current_loss = (
                     0.5 * weight_decay * get_l2_norm_squared(model) + loss
@@ -261,7 +266,7 @@ def sisr(
                     raise OptimizationError(
                         "Optimization failed. This is most likely caused by lr_model being set to high (should be 1e-4 or less in most cases)."
                     )
-            except (np.linalg.LinAlgError, ValueError):
+            except (torch.linalg.LinAlgError, np.linalg.LinAlgError, ValueError):
                 lr_unmix /= factor
                 lr_model /= factor
                 print(
